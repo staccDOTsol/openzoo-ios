@@ -1,3 +1,9 @@
+<a href="https://fullstacc.fun"><img src="https://fullstacc.fun/hero.svg" alt="FullStacc Radio — Night Shift 24/7. Listen live." width="100%"></a>
+
+▶ **[Listen live — FullStacc Radio 24/7](https://fullstacc.fun)** · [Embed the player](https://fullstacc.fun/embed) · [Stream URL](https://fullstacc.fun/stream)
+
+---
+
 # OpenZoo iOS
 
 OpenZoo on iOS is a **CordovaSeeker** app. First-run is an **App Store paywall**, not Stripe checkout and not a wallet. After a StoreKit 2 purchase the iframe at `www/app/` is a grokui-style chat (threads, composer, attach files). There is no SwiftUI app and no Capacitor project.
