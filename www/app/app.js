@@ -21,6 +21,8 @@ var activeId = null;
 var pendingFiles = [];
 var busy = false;
 var directory = null;
+var agentCtl = null;
+var agentRef = null;
 
 var $log = document.getElementById('log');
 var $threads = document.getElementById('threads');
@@ -68,6 +70,11 @@ function blankThread() {
     tier: 'medium',
     race: 0,
     raceNeed: 1,
+    runMode: 'chat',
+    occSessionId: null,
+    ideSessionId: null,
+    ideUrl: null,
+    goalSet: false,
     messages: [],
     contextId: null,
     boundTurnCount: 0,
@@ -103,6 +110,47 @@ function previewOf(thread) {
 
 function jsonText(value) {
   return JSON.stringify(value, null, 2);
+}
+
+function normalizeRunMode(s) {
+  var m = String(s || '').trim().toLowerCase();
+  if (m === 'agent' || m === 'auto') return 'agent';
+  if (m === 'chat' || m === 'ask') return 'chat';
+  return 'chat';
+}
+
+function isAgentMode(thread) {
+  return normalizeRunMode(thread && thread.runMode) === 'agent';
+}
+
+function agentNoKeyMessage() {
+  if (subscription.pending) {
+    return 'Your App Store purchase is saved. Agent waits until the zoo mints the subscription key.';
+  }
+  if (subscription.localUnlock) {
+    return 'This session is unlocked locally. Agent still needs a subscription key — we will not call /api/ide/session without one.';
+  }
+  return 'Agent needs a subscription key. Open Plan to subscribe or restore on the App Store.';
+}
+
+function setRunMode(mode, opts) {
+  opts = opts || {};
+  var want = normalizeRunMode(mode);
+  var t = activeThread();
+  if (!t) return 'chat';
+  if (want === 'agent' && !OpenZooIde.canAgent(subscription.key)) {
+    if (!opts.silent) {
+      addBubble('assistant', agentNoKeyMessage(), { err: true });
+      showPlan();
+    }
+    want = 'chat';
+  }
+  t.runMode = want;
+  saveThreads();
+  renderHeader();
+  if (want === 'agent') openCloudAgent(opts);
+  else hideCloudAgent();
+  return want;
 }
 
 function isContextMissing(payload, status) {
@@ -368,7 +416,7 @@ function addPendingFiles(fileList) {
   var jobs = files.map(function (file) {
     if (file.type && file.type.indexOf('image/') === 0) {
       return readFileDataUrl(file).then(function (dataUrl) {
-        pendingFiles.push({ kind: 'image', name: file.name || 'photo', dataUrl: dataUrl });
+        pendingFiles.push({ kind: 'image', name: file.name || 'photo', dataUrl: dataUrl, file: file });
       });
     }
     if (isTextFile(file) || !file.type) {
@@ -376,17 +424,19 @@ function addPendingFiles(fileList) {
         pendingFiles.push({
           kind: 'text',
           name: file.name || 'note',
-          text: '===== ' + (file.name || 'note') + ' =====\n' + text
+          text: '===== ' + (file.name || 'note') + ' =====\n' + text,
+          file: file
         });
       });
     }
-    pendingFiles.push({ kind: 'file', name: file.name || 'file' });
+    pendingFiles.push({ kind: 'file', name: file.name || 'file', file: file });
     return Promise.resolve();
   });
   return Promise.all(jobs).then(renderChips);
 }
 
 function consumeAttachments(thread) {
+  if (isAgentMode(thread)) return Promise.resolve();
   if (!pendingFiles.length) return Promise.resolve();
   var texts = pendingFiles.filter(function (f) { return f.kind === 'text' && f.text; });
   var names = pendingFiles.map(function (f) { return f.name; });
@@ -520,7 +570,20 @@ function renderHeader() {
       $race.title = 'Ask N models from the tier at once. First countable answers are judged. You pay for every entrant.';
     }
   }
-  if ($model) $model.disabled = !auto && parsed.n >= 2;
+  if ($model) $model.disabled = (!auto && parsed.n >= 2) || isAgentMode(t);
+  var agent = isAgentMode(t);
+  document.body.classList.toggle('agent-mode', agent);
+  var chatBtn = document.getElementById('modeChat');
+  var agentBtn = document.getElementById('modeAgent');
+  if (chatBtn) chatBtn.classList.toggle('on', !agent);
+  if (agentBtn) agentBtn.classList.toggle('on', agent);
+  var tip = document.getElementById('goalTip');
+  if (tip) tip.classList.add('hidden');
+  var stop = document.getElementById('actStop');
+  if (stop) stop.classList.add('hidden');
+  var bar = document.getElementById('bar');
+  if (bar) bar.classList.toggle('hidden', agent);
+  if ($inp) $inp.placeholder = 'Message';
   renderHud();
 }
 
@@ -544,6 +607,8 @@ function renderSidebar() {
       renderSidebar();
       renderLog();
       renderHeader();
+      if (isAgentMode(activeThread())) openCloudAgent({ silent: true });
+      else hideCloudAgent();
     };
     row.querySelector('.tclose').onclick = function (ev) {
       ev.stopPropagation();
@@ -554,6 +619,8 @@ function renderSidebar() {
       renderSidebar();
       renderLog();
       renderHeader();
+      if (isAgentMode(activeThread())) openCloudAgent({ silent: true });
+      else hideCloudAgent();
     };
     $threads.appendChild(row);
   });
@@ -595,7 +662,9 @@ function renderLog() {
   $log.innerHTML = '';
   var t = activeThread();
   if (!t.messages.length) {
-    addBubble('assistant', 'Welcome to the zoo. Attach files or photos if you want this chat to use them — then just talk.');
+    addBubble('assistant', isAgentMode(t)
+      ? 'Agent opens cloud code-server + Cline with your subscription key. Chat stays on fly.dev completions.'
+      : 'Welcome to the zoo. Attach files or photos if you want this chat to use them — then just talk.');
   }
   t.messages.forEach(function (m) {
     if (m.role !== 'user' && m.role !== 'assistant') return;
@@ -1192,17 +1261,142 @@ function retryPending402() {
   });
 }
 
+function showAgentStatus(msg, err) {
+  var status = document.getElementById('agentStatus');
+  if (!status) return;
+  status.textContent = msg || '';
+  status.classList.toggle('err', !!err);
+  status.classList.toggle('hidden', !msg);
+  status.onclick = null;
+}
+
+function hideCloudAgent() {
+  var pane = document.getElementById('agentPane');
+  var frame = document.getElementById('agentFrame');
+  if (pane) pane.classList.add('hidden');
+  if (frame) {
+    try { frame.src = 'about:blank'; } catch (_) {}
+  }
+  if (agentRef) {
+    try { if (agentRef.close) agentRef.close(); } catch (_) {}
+    agentRef = null;
+  }
+  document.body.classList.remove('agent-live');
+  showAgentStatus('');
+}
+
+function openCloudAgent(opts) {
+  opts = opts || {};
+  if (!OpenZooIde.canAgent(subscription.key)) {
+    if (!opts.silent) {
+      addBubble('assistant', agentNoKeyMessage(), { err: true });
+      showPlan();
+    }
+    var locked = activeThread();
+    if (locked) locked.runMode = 'chat';
+    saveThreads();
+    hideCloudAgent();
+    renderHeader();
+    return Promise.resolve();
+  }
+  var pane = document.getElementById('agentPane');
+  if (pane) pane.classList.remove('hidden');
+  document.body.classList.add('agent-live');
+  showAgentStatus('Starting cloud Agent…');
+  return OpenZooIde.openSession(subscription.key).then(function (session) {
+    var loaded = OpenZooIde.loadSession(session, {
+      frame: document.getElementById('agentFrame')
+    });
+    if (loaded.ref) {
+      agentRef = loaded.ref;
+      if (agentRef.addEventListener) {
+        agentRef.addEventListener('exit', function () {
+          agentRef = null;
+          hideCloudAgent();
+          var t = activeThread();
+          if (t) t.runMode = 'chat';
+          saveThreads();
+          renderHeader();
+        });
+      }
+    }
+    var thread = activeThread();
+    if (thread) {
+      thread.ideSessionId = session.id || thread.ideSessionId;
+      thread.ideUrl = session.url;
+      saveThreads();
+    }
+    showAgentStatus('');
+    if (session.password) {
+      copyValue(session.password).catch(function () {});
+    }
+  }).catch(function (err) {
+    hideCloudAgent();
+    var t = activeThread();
+    if (t) t.runMode = 'chat';
+    saveThreads();
+    renderHeader();
+    if (err && err.code === OpenZooIde.REFUSED) {
+      if (!opts.silent) addBubble('assistant', err.message, { err: true });
+      showPlan();
+      return;
+    }
+    if (err && err.code === OpenZooIde.MISSING) {
+      if (!opts.silent) addBubble('assistant', OpenZooIde.NOT_LIVE, { err: true });
+      return;
+    }
+    if (err && err.code === OpenZooIde.NO_KEY) {
+      if (!opts.silent) {
+        addBubble('assistant', agentNoKeyMessage(), { err: true });
+        showPlan();
+      }
+      return;
+    }
+    if (!opts.silent) addBubble('assistant', userFacingPayError(err), { err: true });
+  });
+}
+
+function sendAgent() {
+  return openCloudAgent();
+}
+
+function stopAgent() {
+  if (agentCtl) {
+    try { agentCtl.abort(); } catch (_) {}
+    agentCtl = null;
+  }
+  hideCloudAgent();
+  var thread = activeThread();
+  if (thread) thread.runMode = 'chat';
+  saveThreads();
+  renderHeader();
+}
+
 function submit() {
   var text = $inp.value.trim();
   if ((!text && !pendingFiles.length) || busy) return;
+  var thread = activeThread();
+  if (/^\/mode\b/i.test(text)) {
+    var want = text.replace(/^\/mode\s*/i, '').trim();
+    $inp.value = '';
+    $inp.style.height = 'auto';
+    addBubble('user', text);
+    thread.messages.push({ role: 'user', content: text });
+    var next = setRunMode(want);
+    addBubble('assistant', next === 'agent'
+      ? 'Run mode set to agent — cloud code-server + Cline.'
+      : 'Run mode set to chat — completions.');
+    saveThreads();
+    return;
+  }
   busy = true;
   document.getElementById('send').disabled = true;
-  var thread = activeThread();
   consumeAttachments(thread).then(function () {
     if (!text) text = thread.usingLabel ? 'Use what I just attached.' : '';
     if (!text) return;
     $inp.value = '';
     $inp.style.height = 'auto';
+    if (isAgentMode(thread)) return;
     return sendChat(text);
   }).catch(function (err) {
     addBubble('assistant', userFacingPayError(err), { err: true });
@@ -1249,6 +1443,7 @@ function startNewChat() {
   activeId = t.id;
   saveThreads();
   closeSidebar();
+  hideCloudAgent();
   renderSidebar();
   renderLog();
   renderHeader();
@@ -1327,6 +1522,12 @@ document.addEventListener('click', function (ev) {
   if (panel.contains(ev.target) || btn.contains(ev.target)) return;
   panel.classList.remove('show');
 });
+var modeChatBtn = document.getElementById('modeChat');
+var modeAgentBtn = document.getElementById('modeAgent');
+if (modeChatBtn) modeChatBtn.onclick = function () { setRunMode('chat'); };
+if (modeAgentBtn) modeAgentBtn.onclick = function () { setRunMode('agent'); };
+var stopBtn = document.getElementById('actStop');
+if (stopBtn) stopBtn.onclick = stopAgent;
 document.getElementById('plan-btn').onclick = showPlan;
 document.getElementById('wallet-close').onclick = function () {
   document.getElementById('walletOverlay').classList.remove('show');
@@ -1358,6 +1559,13 @@ window.addEventListener('message', function (event) {
     subscription.productId = data.productId || null;
     subscription.pending = !!data.pending;
     subscription.localUnlock = !!data.localUnlock;
+    if (isAgentMode(activeThread())) {
+      if (!OpenZooIde.canAgent(subscription.key)) {
+        setRunMode('chat', { silent: true });
+      } else {
+        openCloudAgent({ silent: true });
+      }
+    }
     if (data.address) {
       wallet.address = data.address;
       wallet.method = data.method;
